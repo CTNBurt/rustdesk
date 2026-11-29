@@ -65,6 +65,19 @@ jobs:
             throw "Failed to replace constants. replacedServer=$replacedServer replacedKey=$replacedKey"
           }
 
+      - name: Cache vcpkg and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed
+            vcpkg_installed
+            ~\.cargo\registry
+            ~\.cargo\git
+            target
+          key: win-rustdesk-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          restore-keys: |
+            win-rustdesk-
+
       - name: Install Windows dependencies and configure paths
         shell: pwsh
         run: |
@@ -102,17 +115,21 @@ jobs:
 
           $searchRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed") | Where-Object { Test-Path $_ }
           $vp8 = Get-ChildItem -Path $searchRoots -Filter "vp8.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($null -eq $vp8) {
-            throw "vp8.h not found anywhere under workspace or $vcpkgRoot"
-          }
-          $vpxIncRoot = Split-Path (Split-Path $vp8.FullName -Parent) -Parent
-          Write-Host "Found vpx include root: $vpxIncRoot"
+          $opusHdr = Get-ChildItem -Path $searchRoots -Filter "opus_multistream.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
 
-          $incDirs = @(
-            $vpxIncRoot,
-            "$PWD\vcpkg_installed\x64-windows-static\include",
-            "$vcpkgRoot\installed\x64-windows-static\include"
-          ) | Where-Object { Test-Path $_ } | Select-Object -Unique
+          $incDirs = @()
+          if ($null -ne $vp8) {
+            $incDirs += (Split-Path (Split-Path $vp8.FullName -Parent) -Parent)
+            Write-Host "Found vp8.h at: $($vp8.FullName)"
+          }
+          if ($null -ne $opusHdr) {
+            $incDirs += (Split-Path (Split-Path $opusHdr.FullName -Parent) -Parent)
+            Write-Host "Found opus_multistream.h at: $($opusHdr.FullName)"
+          }
+          foreach ($stdInc in @("$PWD\vcpkg_installed\x64-windows-static\include", "$vcpkgRoot\installed\x64-windows-static\include")) {
+            if (Test-Path $stdInc) { $incDirs += $stdInc }
+          }
+          $incDirs = @($incDirs | Select-Object -Unique)
 
           $libFiles = Get-ChildItem -Path $searchRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
           Write-Host "=== Matching opus/vpx/yuv libs ==="
@@ -206,10 +223,25 @@ jobs:
           )
           EOF
 
+      - name: Cache vcpkg and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/vcpkg/installed
+            vcpkg_installed
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mac-rustdesk-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          restore-keys: |
+            mac-rustdesk-
+
       - name: Install macOS dependencies via vcpkg
         run: |
           brew install nasm cmake ninja pkg-config
-          git clone https://github.com/microsoft/vcpkg "$HOME/vcpkg"
+          if [ ! -d "$HOME/vcpkg/.git" ]; then
+            git clone https://github.com/microsoft/vcpkg "$HOME/vcpkg"
+          fi
           "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           python3 - <<'EOF'
           import json, pathlib
