@@ -70,15 +70,16 @@ jobs:
         with:
           path: |
             C:\vcpkg\installed
+            C:\vcpkg\packages
             vcpkg_installed
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: win-rustdesk-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          key: win-rustdesk-v2-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
           restore-keys: |
-            win-rustdesk-
+            win-rustdesk-v2-
 
-      - name: Install Windows dependencies and configure paths
+      - name: Install Windows dependencies and sync headers/libs
         shell: pwsh
         run: |
           $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
@@ -113,30 +114,38 @@ jobs:
 
           & "$vcpkgRoot\vcpkg.exe" install --triplet x64-windows-static
 
-          $searchRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed") | Where-Object { Test-Path $_ }
-          $vp8 = Get-ChildItem -Path $searchRoots -Filter "vp8.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          $opusHdr = Get-ChildItem -Path $searchRoots -Filter "opus_multistream.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $targetInc = "$vcpkgRoot\installed\x64-windows-static\include"
+          $targetLib = "$vcpkgRoot\installed\x64-windows-static\lib"
+          New-Item -ItemType Directory -Force -Path $targetInc, $targetLib | Out-Null
 
-          $incDirs = @()
+          $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages") | Where-Object { Test-Path $_ }
+
+          $vp8 = Get-ChildItem -Path $scanRoots -Filter "vp8.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($null -ne $vp8) {
-            $incDirs += (Split-Path (Split-Path $vp8.FullName -Parent) -Parent)
-            Write-Host "Found vp8.h at: $($vp8.FullName)"
+            $vpxSrcDir = $vp8.DirectoryName
+            Write-Host "Found vpx headers at: $vpxSrcDir"
+            Copy-Item -Path "$vpxSrcDir\*" -Destination "$targetInc\vpx" -Recurse -Force -ErrorAction SilentlyContinue
+            Copy-Item -Path "$vpxSrcDir\*" -Destination "$PWD\libs\scrap\src\bindings\vpx" -Recurse -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "WARNING: vp8.h not found in scanRoots"
           }
+
+          $opusHdr = Get-ChildItem -Path $scanRoots -Filter "opus_multistream.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($null -ne $opusHdr) {
-            $incDirs += (Split-Path (Split-Path $opusHdr.FullName -Parent) -Parent)
-            Write-Host "Found opus_multistream.h at: $($opusHdr.FullName)"
+            $opusSrcDir = $opusHdr.DirectoryName
+            Write-Host "Found opus headers at: $opusSrcDir"
+            Copy-Item -Path "$opusSrcDir\*" -Destination "$targetInc\opus" -Recurse -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "WARNING: opus_multistream.h not found in scanRoots"
           }
-          foreach ($stdInc in @("$PWD\vcpkg_installed\x64-windows-static\include", "$vcpkgRoot\installed\x64-windows-static\include")) {
-            if (Test-Path $stdInc) { $incDirs += $stdInc }
+
+          $libFiles = Get-ChildItem -Path $scanRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
+          $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv" } | ForEach-Object {
+            Write-Host "Found lib: $($_.FullName)"
+            Copy-Item -Path $_.FullName -Destination $targetLib -Force -ErrorAction SilentlyContinue
           }
-          $incDirs = @($incDirs | Select-Object -Unique)
 
-          $libFiles = Get-ChildItem -Path $searchRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
-          Write-Host "=== Matching opus/vpx/yuv libs ==="
-          $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv" } | ForEach-Object { Write-Host $_.FullName }
-          $libDirs = @($libFiles | ForEach-Object { $_.DirectoryName } | Select-Object -Unique)
-
-          $clangArgs = ($incDirs | ForEach-Object { "-I$_" }) -join " "
+          $libDirs = @($libFiles | ForEach-Object { $_.DirectoryName } | Select-Object -Unique) + @($targetLib) | Select-Object -Unique
           $nativeFlags = ($libDirs | ForEach-Object { "-L", "native=$_" })
           $rustFlagsList = @("-C", "target-feature=+crt-static") + $nativeFlags
           $rustFlagsToml = ($rustFlagsList | ForEach-Object { "`"$($_.Replace('\', '\\'))`"" }) -join ", "
@@ -146,8 +155,6 @@ jobs:
           [env]
           VCPKG_ROOT = "$($vcpkgRoot.Replace('\', '\\'))"
           VCPKG_DEFAULT_TRIPLET = "x64-windows-static"
-          BINDGEN_EXTRA_CLANG_ARGS = "$($clangArgs.Replace('\', '\\'))"
-          BINDGEN_EXTRA_CLANG_ARGS_x86_64-pc-windows-msvc = "$($clangArgs.Replace('\', '\\'))"
 
           [build]
           rustflags = [$rustFlagsToml]
@@ -155,8 +162,6 @@ jobs:
 
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_DEFAULT_TRIPLET=x64-windows-static" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "BINDGEN_EXTRA_CLANG_ARGS=$clangArgs" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "BINDGEN_EXTRA_CLANG_ARGS_x86_64-pc-windows-msvc=$clangArgs" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build Windows release binary
         shell: pwsh
