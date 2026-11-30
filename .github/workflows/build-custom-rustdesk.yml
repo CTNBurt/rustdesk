@@ -75,11 +75,11 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: win-rustdesk-v3-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          key: win-rustdesk-v4-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
           restore-keys: |
-            win-rustdesk-v3-
+            win-rustdesk-v4-
 
-      - name: Install Windows dependencies and force-copy vpx headers into vcpkg include
+      - name: Install Windows dependencies and sync headers/libs
         shell: pwsh
         run: |
           $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
@@ -96,7 +96,7 @@ jobs:
               $manifest | Add-Member -MemberType NoteProperty -Name "dependencies" -Value @()
             }
             $deps = @($manifest.dependencies)
-            foreach ($pkg in @("opus", "libvpx", "libyuv")) {
+            foreach ($pkg in @("opus", "libvpx", "libyuv", "aom")) {
               $exists = $false
               foreach ($d in $deps) {
                 if (($d -is [string] -and $d -eq $pkg) -or ($d.name -eq $pkg)) {
@@ -116,32 +116,32 @@ jobs:
 
           $targetInc = "$vcpkgRoot\installed\x64-windows-static\include"
           $targetLib = "$vcpkgRoot\installed\x64-windows-static\lib"
-          New-Item -ItemType Directory -Force -Path "$targetInc\vpx", "$targetInc\opus", $targetLib | Out-Null
+          New-Item -ItemType Directory -Force -Path "$targetInc\vpx", "$targetInc\opus", "$targetInc\aom", $targetLib | Out-Null
 
           $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages", "$vcpkgRoot\buildtrees") | Where-Object { Test-Path $_ }
 
-          $vp8 = Get-ChildItem -Path $scanRoots -Filter "vp8.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($null -ne $vp8) {
-            $vpxSrcDir = $vp8.DirectoryName
-            Write-Host "Syncing vpx headers from: $vpxSrcDir -> $targetInc\vpx"
-            Copy-Item -Path "$vpxSrcDir\*" -Destination "$targetInc\vpx" -Recurse -Force -ErrorAction SilentlyContinue
-          } else {
-            throw "vp8.h not found anywhere in vcpkg directories!"
+          $headerMap = @{
+            "vp8.h" = "$targetInc\vpx"
+            "opus_multistream.h" = "$targetInc\opus"
+            "aom.h" = "$targetInc\aom"
           }
 
-          if (-not (Test-Path "$targetInc\vpx\vp8.h")) {
-            throw "Failed to place vp8.h at $targetInc\vpx\vp8.h"
+          foreach ($kv in $headerMap.GetEnumerator()) {
+            $foundHdr = Get-ChildItem -Path $scanRoots -Filter $kv.Key -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $foundHdr) {
+              Write-Host "Syncing $($kv.Key) from $($foundHdr.DirectoryName) -> $($kv.Value)"
+              Copy-Item -Path "$($foundHdr.DirectoryName)\*" -Destination $kv.Value -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+              Write-Host "WARNING: $($kv.Key) not found in scanRoots"
+            }
           }
 
-          $opusHdr = Get-ChildItem -Path $scanRoots -Filter "opus_multistream.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($null -ne $opusHdr) {
-            $opusSrcDir = $opusHdr.DirectoryName
-            Write-Host "Syncing opus headers from: $opusSrcDir -> $targetInc\opus"
-            Copy-Item -Path "$opusSrcDir\*" -Destination "$targetInc\opus" -Recurse -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path "$targetInc\aom\aom.h")) {
+            throw "Failed to place aom.h at $targetInc\aom\aom.h"
           }
 
           $libFiles = Get-ChildItem -Path $scanRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
-          $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv" } | ForEach-Object {
+          $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv|aom" } | ForEach-Object {
             Write-Host "Found lib: $($_.FullName)"
             Copy-Item -Path $_.FullName -Destination $targetLib -Force -ErrorAction SilentlyContinue
           }
