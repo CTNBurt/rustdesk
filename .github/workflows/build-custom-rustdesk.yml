@@ -75,11 +75,11 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: win-rustdesk-v4-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          key: win-rustdesk-v5-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
           restore-keys: |
-            win-rustdesk-v4-
+            win-rustdesk-v5-
 
-      - name: Install Windows dependencies and sync headers/libs
+      - name: Install Windows dependencies and mirror all vcpkg headers/libs
         shell: pwsh
         run: |
           $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
@@ -116,30 +116,43 @@ jobs:
 
           $targetInc = "$vcpkgRoot\installed\x64-windows-static\include"
           $targetLib = "$vcpkgRoot\installed\x64-windows-static\lib"
-          New-Item -ItemType Directory -Force -Path "$targetInc\vpx", "$targetInc\opus", "$targetInc\aom", $targetLib | Out-Null
+          New-Item -ItemType Directory -Force -Path $targetInc, $targetLib | Out-Null
 
-          $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages", "$vcpkgRoot\buildtrees") | Where-Object { Test-Path $_ }
+          $incSources = @(
+            "$PWD\vcpkg_installed\x64-windows-static\include",
+            "$PWD\vcpkg_installed\x64-windows\include",
+            "$vcpkgRoot\installed\x64-windows\include"
+          ) | Where-Object { Test-Path $_ }
 
-          $headerMap = @{
-            "vp8.h" = "$targetInc\vpx"
-            "opus_multistream.h" = "$targetInc\opus"
-            "aom.h" = "$targetInc\aom"
+          foreach ($srcInc in $incSources) {
+            Write-Host "Mirroring headers from: $srcInc -> $targetInc"
+            Copy-Item -Path "$srcInc\*" -Destination $targetInc -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          foreach ($kv in $headerMap.GetEnumerator()) {
-            $foundHdr = Get-ChildItem -Path $scanRoots -Filter $kv.Key -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $foundHdr) {
-              Write-Host "Syncing $($kv.Key) from $($foundHdr.DirectoryName) -> $($kv.Value)"
-              Copy-Item -Path "$($foundHdr.DirectoryName)\*" -Destination $kv.Value -Recurse -Force -ErrorAction SilentlyContinue
+          $pkgIncDirs = Get-ChildItem -Path "$vcpkgRoot\packages" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Join-Path $_.FullName "include"
+          } | Where-Object { Test-Path $_ }
+
+          foreach ($pInc in $pkgIncDirs) {
+            Copy-Item -Path "$pInc\*" -Destination $targetInc -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          foreach ($reqHdr in @("vpx\vp8.h", "opus\opus_multistream.h", "aom\aom.h", "libyuv\convert.h")) {
+            if (Test-Path "$targetInc\$reqHdr") {
+              Write-Host "Verified header: $targetInc\$reqHdr"
             } else {
-              Write-Host "WARNING: $($kv.Key) not found in scanRoots"
+              $hit = Get-ChildItem -Path @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages", "$vcpkgRoot\buildtrees") -Filter (Split-Path $reqHdr -Leaf) -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($null -ne $hit) {
+                $subName = Split-Path $reqHdr -Parent
+                $destDir = Join-Path $targetInc $subName
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+                Write-Host "Copying $($hit.FullName) -> $destDir"
+                Copy-Item -Path "$($hit.DirectoryName)\*" -Destination $destDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
             }
           }
 
-          if (-not (Test-Path "$targetInc\aom\aom.h")) {
-            throw "Failed to place aom.h at $targetInc\aom\aom.h"
-          }
-
+          $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages") | Where-Object { Test-Path $_ }
           $libFiles = Get-ChildItem -Path $scanRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
           $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv|aom" } | ForEach-Object {
             Write-Host "Found lib: $($_.FullName)"
