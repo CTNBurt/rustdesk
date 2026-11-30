@@ -75,9 +75,9 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: win-rustdesk-v5-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          key: win-rustdesk-v6-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
           restore-keys: |
-            win-rustdesk-v5-
+            win-rustdesk-v6-
 
       - name: Install Windows dependencies and mirror all vcpkg headers/libs
         shell: pwsh
@@ -137,32 +137,15 @@ jobs:
             Copy-Item -Path "$pInc\*" -Destination $targetInc -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          foreach ($reqHdr in @("vpx\vp8.h", "opus\opus_multistream.h", "aom\aom.h", "libyuv\convert.h")) {
-            if (Test-Path "$targetInc\$reqHdr") {
-              Write-Host "Verified header: $targetInc\$reqHdr"
-            } else {
-              $hit = Get-ChildItem -Path @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages", "$vcpkgRoot\buildtrees") -Filter (Split-Path $reqHdr -Leaf) -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($null -ne $hit) {
-                $subName = Split-Path $reqHdr -Parent
-                $destDir = Join-Path $targetInc $subName
-                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-                Write-Host "Copying $($hit.FullName) -> $destDir"
-                Copy-Item -Path "$($hit.DirectoryName)\*" -Destination $destDir -Recurse -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-
           $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages") | Where-Object { Test-Path $_ }
           $libFiles = Get-ChildItem -Path $scanRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
           $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv|aom" } | ForEach-Object {
-            Write-Host "Found lib: $($_.FullName)"
             Copy-Item -Path $_.FullName -Destination $targetLib -Force -ErrorAction SilentlyContinue
           }
 
           $libDirs = @($libFiles | ForEach-Object { $_.DirectoryName } | Select-Object -Unique) + @($targetLib) | Select-Object -Unique
           $nativeFlags = ($libDirs | ForEach-Object { "-L", "native=$_" })
-          $rustFlagsList = @("-C", "target-feature=+crt-static") + $nativeFlags
-          $rustFlagsToml = ($rustFlagsList | ForEach-Object { "`"$($_.Replace('\', '\\'))`"" }) -join ", "
+          $rustFlagsToml = ($nativeFlags | ForEach-Object { "`"$($_.Replace('\', '\\'))`"" }) -join ", "
 
           New-Item -ItemType Directory -Force -Path ".cargo" | Out-Null
           @"
@@ -180,6 +163,8 @@ jobs:
       - name: Build Windows release binary
         shell: pwsh
         run: |
+          $env:CARGO_ENCODED_RUSTFLAGS = ""
+          $env:RUSTFLAGS = ""
           cargo build --release --bin rustdesk
 
       - uses: actions/upload-artifact@v4
