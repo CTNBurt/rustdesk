@@ -296,8 +296,55 @@ jobs:
       - name: Build macOS release binary and DMG
         run: |
           cargo build --release --bin rustdesk
-          mkdir -p /tmp/rustdesk-dmg
-          cp target/release/rustdesk /tmp/rustdesk-dmg/
+
+          APP_DIR="/tmp/rustdesk-dmg/RustDesk.app"
+          rm -rf /tmp/rustdesk-dmg
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
+
+          cp target/release/rustdesk "$APP_DIR/Contents/MacOS/RustDesk"
+          chmod +x "$APP_DIR/Contents/MacOS/RustDesk"
+
+          # 尋找並複製 libsciter.dylib 到 Frameworks 與 MacOS 目錄
+          SCITER_LIB=$(find "$PWD" "$HOME" /usr/local /opt -name "libsciter.dylib" 2>/dev/null | head -n 1 || true)
+          if [ -n "$SCITER_LIB" ] && [ -f "$SCITER_LIB" ]; then
+            echo "Found libsciter.dylib at: $SCITER_LIB"
+            cp "$SCITER_LIB" "$APP_DIR/Contents/Frameworks/"
+            cp "$SCITER_LIB" "$APP_DIR/Contents/MacOS/"
+            install_name_tool -add_rpath "@loader_path/../Frameworks" "$APP_DIR/Contents/MacOS/RustDesk" 2>/dev/null || true
+            install_name_tool -add_rpath "@executable_path" "$APP_DIR/Contents/MacOS/RustDesk" 2>/dev/null || true
+          else
+            echo "WARNING: libsciter.dylib not found in local/vcpkg/cargo paths"
+          fi
+
+          # 若 repo 內有現成 Info.plist 或圖示則一併帶入，否則建立基本 Info.plist
+          if [ -f "Info.plist" ]; then
+            cp Info.plist "$APP_DIR/Contents/Info.plist"
+          elif [ -f "res/Info.plist" ]; then
+            cp res/Info.plist "$APP_DIR/Contents/Info.plist"
+          else
+            cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>RustDesk</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.carriez.rustdesk</string>
+            <key>CFBundleName</key>
+            <string>RustDesk</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.0</string>
+          </dict>
+          </plist>
+          PLIST
+          fi
+
+          find "$PWD" "$HOME" -maxdepth 4 -name "*.icns" 2>/dev/null | head -n 1 | xargs -I{} cp "{}" "$APP_DIR/Contents/Resources/icon.icns" 2>/dev/null || true
+
+          xattr -cr "$APP_DIR"
           hdiutil create -volname "RustDesk-Custom" -srcfolder /tmp/rustdesk-dmg -ov -format UDZO RustDesk-macOS.dmg
 
       - uses: actions/upload-artifact@v4
