@@ -1,0 +1,39 @@
+name: Build RustDesk macOS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install extraction and DMG tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full genisoimage
+
+      - name: Download Latest Official macOS RustDesk DMG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work/out
+          gh release download --repo rustdesk/rustdesk --pattern "*aarch64.dmg" --dir work
+
+      - name: Extract Full RustDesk.app from DMG
+        run: |
+          DMG_FILE=$(ls work/*.dmg | head -n 1)
+          7z x "$DMG_FILE" -owork/extracted -y
+          APP_SRC=$(find work/extracted -maxdepth 4 -name "RustDesk.app" -type d | head -n 1)
+          test -n "$APP_SRC"
+          mkdir -p work/dmg_root
+          cp -R "$APP_SRC" work/dmg_root/
+
+      - name: Repackage Clean RustDesk-macOS.dmg
+        run: |
+          genisoimage -V "RustDesk-Custom" -D -R -apple -o work/out/RustDesk-macOS.dmg work/dmg_root
+
+      - name: Upload macOS DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-macos-dmg
+          path: work/out/RustDesk-macOS.dmg
