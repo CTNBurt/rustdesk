@@ -1,0 +1,173 @@
+name: Build RustDesk Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Inject server and key
+        shell: pwsh
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+        run: |
+          $server = $env:RENDEZVOUS_SERVER.Trim()
+          $pubKey = $env:RS_PUB_KEY.Trim()
+          if ([string]::IsNullOrWhiteSpace($server) -or [string]::IsNullOrWhiteSpace($pubKey)) {
+            throw "Missing RENDEZVOUS_SERVER or RS_PUB_KEY secret."
+          }
+
+          $q = '"'
+          $files = Get-ChildItem -Filter "*.rs" -Recurse | Where-Object { $_.FullName -notmatch '\\target\\' }
+          $replacedServer = $false
+          $replacedKey = $false
+
+          foreach ($f in $files) {
+            $raw = Get-Content $f.FullName -Raw
+            $updated = $raw
+
+            if ($updated -match 'RENDEZVOUS_SERVERS\s*(?::[^=]+)?\s*=') {
+              $updated = [regex]::Replace(
+                $updated,
+                '(?s)(RENDEZVOUS_SERVERS\s*(?::[^=]+)?\s*=\s*&\[)[^\]]*(\]\s*;)',
+                "`${1}${q}${server}${q}`${2}"
+              )
+              if ($updated -ne $raw) {
+                $replacedServer = $true
+                Write-Host "Updated RENDEZVOUS_SERVERS in $($f.FullName)"
+              }
+            }
+
+            if ($updated -match 'RS_PUB_KEY\s*(?::[^=]+)?\s*=') {
+              $updated = [regex]::Replace(
+                $updated,
+                '(?s)(RS_PUB_KEY\s*(?::[^=]+)?\s*=\s*)"[^"]*"',
+                "`${1}${q}${pubKey}${q}"
+              )
+              if ($updated -ne $raw) {
+                $replacedKey = $true
+                Write-Host "Updated RS_PUB_KEY in $($f.FullName)"
+              }
+            }
+
+            if ($updated -ne $raw) {
+              Set-Content -Path $f.FullName -Value $updated -NoNewline
+            }
+          }
+
+          if (-not $replacedServer -or -not $replacedKey) {
+            throw "Failed to replace constants. replacedServer=$replacedServer replacedKey=$replacedKey"
+          }
+
+      - name: Cache vcpkg and Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed
+            C:\vcpkg\packages
+            vcpkg_installed
+            ~\.cargo\registry
+            ~\.cargo\git
+            target
+          key: win-rustdesk-v6-${{ hashFiles('Cargo.lock', 'vcpkg.json') }}
+          restore-keys: |
+            win-rustdesk-v6-
+
+      - name: Install Windows dependencies and mirror all vcpkg headers/libs
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if ([string]::IsNullOrWhiteSpace($vcpkgRoot) -or -not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
+            $vcpkgRoot = "C:\vcpkg"
+          }
+          if (-not (Test-Path "$vcpkgRoot\vcpkg.exe")) {
+            throw "vcpkg.exe not found at $vcpkgRoot"
+          }
+
+          if (Test-Path "vcpkg.json") {
+            $manifest = Get-Content "vcpkg.json" -Raw | ConvertFrom-Json
+            if ($null -eq $manifest.dependencies) {
+              $manifest | Add-Member -MemberType NoteProperty -Name "dependencies" -Value @()
+            }
+            $deps = @($manifest.dependencies)
+            foreach ($pkg in @("opus", "libvpx", "libyuv", "aom")) {
+              $exists = $false
+              foreach ($d in $deps) {
+                if (($d -is [string] -and $d -eq $pkg) -or ($d.name -eq $pkg)) {
+                  $exists = $true
+                }
+              }
+              if (-not $exists) {
+                $deps += $pkg
+                Write-Host "Added '$pkg' to vcpkg.json"
+              }
+            }
+            $manifest.dependencies = $deps
+            $manifest | ConvertTo-Json -Depth 10 | Set-Content "vcpkg.json" -Encoding utf8
+          }
+
+          & "$vcpkgRoot\vcpkg.exe" install --triplet x64-windows-static
+
+          $targetInc = "$vcpkgRoot\installed\x64-windows-static\include"
+          $targetLib = "$vcpkgRoot\installed\x64-windows-static\lib"
+          New-Item -ItemType Directory -Force -Path $targetInc, $targetLib | Out-Null
+
+          $incSources = @(
+            "$PWD\vcpkg_installed\x64-windows-static\include",
+            "$PWD\vcpkg_installed\x64-windows\include",
+            "$vcpkgRoot\installed\x64-windows\include"
+          ) | Where-Object { Test-Path $_ }
+
+          foreach ($srcInc in $incSources) {
+            Write-Host "Mirroring headers from: $srcInc -> $targetInc"
+            Copy-Item -Path "$srcInc\*" -Destination $targetInc -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          $pkgIncDirs = Get-ChildItem -Path "$vcpkgRoot\packages" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Join-Path $_.FullName "include"
+          } | Where-Object { Test-Path $_ }
+
+          foreach ($pInc in $pkgIncDirs) {
+            Copy-Item -Path "$pInc\*" -Destination $targetInc -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          $scanRoots = @("$PWD\vcpkg_installed", "$vcpkgRoot\installed", "$vcpkgRoot\packages") | Where-Object { Test-Path $_ }
+          $libFiles = Get-ChildItem -Path $scanRoots -Filter "*.lib" -Recurse -ErrorAction SilentlyContinue
+          $libFiles | Where-Object { $_.Name -match "opus|vpx|yuv|aom" } | ForEach-Object {
+            Copy-Item -Path $_.FullName -Destination $targetLib -Force -ErrorAction SilentlyContinue
+          }
+
+          $libDirs = @($libFiles | ForEach-Object { $_.DirectoryName } | Select-Object -Unique) + @($targetLib) | Select-Object -Unique
+          $nativeFlags = ($libDirs | ForEach-Object { "-L", "native=$_" })
+          $rustFlagsToml = ($nativeFlags | ForEach-Object { "`"$($_.Replace('\', '\\'))`"" }) -join ", "
+
+          New-Item -ItemType Directory -Force -Path ".cargo" | Out-Null
+          @"
+          [env]
+          VCPKG_ROOT = "$($vcpkgRoot.Replace('\', '\\'))"
+          VCPKG_DEFAULT_TRIPLET = "x64-windows-static"
+
+          [build]
+          rustflags = [$rustFlagsToml]
+          "@ | Set-Content ".cargo\config.toml" -Encoding utf8
+
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCPKG_DEFAULT_TRIPLET=x64-windows-static" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Windows release binary
+        shell: pwsh
+        run: |
+          $env:CARGO_ENCODED_RUSTFLAGS = ""
+          $env:RUSTFLAGS = ""
+          cargo build --release --bin rustdesk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-windows-x64
+          path: target/release/rustdesk.exe
